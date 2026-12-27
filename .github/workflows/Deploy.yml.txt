@@ -1,0 +1,151 @@
+name: Deploy RailVerse
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v5
+      - name: Download and extract game
+        run: |
+          curl -fL --retry 3 "https://github.com/${GITHUB_REPOSITORY}/releases/download/V2.7/RailVerse_2.7_GitHub_Safari.zip" -o game.zip
+          echo "99422d289f281382bf4b52d5e0b5d26cddf1fd9853db1f482b66bc56b66d3f4e  game.zip" | sha256sum -c -
+          unzip -q game.zip -d site
+          test -f site/index.html
+          test -f site/assets/engine.js
+          test -d site/rv18
+          python - site <<'PYTHON_PATCH'
+          from pathlib import Path
+          import sys
+          root=Path(sys.argv[1] if len(sys.argv)>1 else 'original')
+          p=root/'assets/engine.js'
+          engine=p.read_text()
+          h=root/'index.html'
+          html=h.read_text()
+          def one(s,a,b):
+           assert s.count(a)==1,(a[:80],s.count(a))
+           return s.replace(a,b,1)
+          # iOS-only memory profile; ?rvSafariSafe=1 enables test or Android opt-in.
+          flag="""<script>window.rvSafariSafe=new URLSearchParams(location.search).get('rvSafariSafe')==='1';</script>"""
+          html=one(html,'<head>','<head>'+flag)
+          # Native compressed media playback rather than holding decoded PCM for each clip.
+          stream="""function rvSafariStreamStop(entry){
+           if(!entry?.media)return;
+           try{entry.media.pause();entry.media.onended=null;entry.media.onerror=null;entry.media.removeAttribute('src');entry.media.load()}catch(_){}
+           if(entry.url)URL.revokeObjectURL(entry.url);if(entry.timer)clearTimeout(entry.timer)
+          }
+          function rvSafariStreamPlay(id,channel,vol=.7,loop=false,seconds=0,cue=null){
+           const b=RV_AUDIO_BANK[id];if(!b||!b.data||!rvAudioActive())return false;
+           const old=RV_AUDIO.ch.get(channel);if(old?.id===id&&loop)return true;
+           rvAudioStop(channel);
+           // Bound concurrent native audio decoders on memory-constrained iOS.
+           if(RV_AUDIO.ch.size>=3){let c=[...RV_AUDIO.ch.keys()].find(k=>['platform','vendor','motion','rvRealismPass','rvWheelRail','rvBridge'].includes(k));if(c)rvAudioStop(c);else if(!['horn','startup','pa'].includes(channel))return false}
+           try{
+            let raw=atob(b.data),bytes=new Uint8Array(raw.length);
+            for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+            let url=URL.createObjectURL(new Blob([bytes],{type:'audio/mpeg'})),media=new Audio();
+            media.preload='metadata';media.loop=loop;media.volume=Math.max(0,Math.min(1,vol));media.src=url;
+            const entry={id,channel,loop,token:++RV_AUDIO.token,source:null,gain:null,vol,media,url,rv16Cue:!!cue};
+            RV_AUDIO.ch.set(channel,entry);
+            const end=()=>{if(RV_AUDIO.ch.get(channel)===entry){RV_AUDIO.ch.delete(channel);rvSafariStreamStop(entry)}};
+            media.onended=end;media.onerror=end;
+            let start=media.play();
+            if(start?.then)start.then(()=>{if(RV_AUDIO.ch.get(channel)!==entry)return;
+              RV_AUDIO.played.push({id,channel,route:route?.id||'',station:rvNearestStation()?.name||'',time:Math.round(sim?.elapsed||0),nativeStream:true});
+              if(RV_AUDIO.played.length>100)RV_AUDIO.played.shift();
+              if(seconds>0)entry.timer=setTimeout(end,seconds*1000)
+            }).catch(()=>{if(cue&&sim?.engine===cue)cue.rv16CueQueued=false;end()});
+            return true
+           }catch(e){console.warn('Safari audio stream unavailable',String(e));return false}
+          }
+          """
+          engine=one(engine,'function rvAudioPlay(id,channel,vol=.7,loop=false){',stream+'\nfunction rvAudioPlay(id,channel,vol=.7,loop=false){\n if(window.rvSafariSafe)return rvSafariStreamPlay(id,channel,vol,loop);')
+          engine=one(engine,'if(!c)return;RV_AUDIO.ch.delete(channel);\n try{c.source?.stop()}','if(!c)return;RV_AUDIO.ch.delete(channel);\n if(c.media){rvSafariStreamStop(c);return;}\n try{c.source?.stop()}')
+          engine=one(engine,'function rvAudioGain(channel,v){let e=RV_AUDIO.ch.get(channel);','function rvAudioGain(channel,v){let e=RV_AUDIO.ch.get(channel);if(e?.media){try{e.media.volume=Math.max(0,Math.min(1,v))}catch(_){}e.vol=v;return;}')
+          # Use exact original startup recording and original cue duration without whole decoded PCM.
+          html=one(html,"let id=c.id,channel='startup',vol=c.kind.includes('cold-start')?.83:.52;","let id=c.id,channel='startup',vol=c.kind.includes('cold-start')?.83:.52;\n if(window.rvSafariSafe){let duration=c.kind.includes('cold-start')?10:Math.max(1,Math.min(3.15,e.duration-.25));let ok=rvSafariStreamPlay(id,channel,vol,false,duration,e);if(ok){e.rv16CueQueued=true;e.startupPlayed=true;RV_AUDIO.startup=true;}return ok;}")
+          # Avoid allocating real-time convolution/extra procedural audio graph on iOS only.
+          html=one(html,"function tick(){let r=R.tick.apply(this,arguments);if(!rvAudioActive()","function tick(){let r=R.tick.apply(this,arguments);if(window.rvSafariSafe)return r;if(!rvAudioActive()")
+          # Lower actual GPU texture budget and limit decode concurrency. Preserve 3D assets.
+          engine=one(engine,"function rvTexturePixelLimit(q,srgb){let raw=","function rvTexturePixelLimit(q,srgb){if(window.rvSafariSafe)return srgb?512:256;let raw=")
+          engine=one(engine,"function rvPerfTextureLimitActive(){let m=rvPerfMem();","function rvPerfTextureLimitActive(){if(window.rvSafariSafe)return 1;let m=rvPerfMem();")
+          engine=one(engine,"function rvPerfPixelCap(w,h,q){\n const l=","function rvPerfPixelCap(w,h,q){\n if(window.rvSafariSafe)return Math.max(.1,Math.min(1,Math.sqrt(230400/(Math.max(1,w)*Math.max(1,h)))));\n const l=")
+          # In opt-in safe mode, reuse fewer approved prototypes and omit the smoke shader while diagnosing start crash.
+          html=one(html,"for(let k of trafficIds(rt,id)){","for(let k of (window.rvSafariSafe?trafficIds(rt,id).slice(0,2):trafficIds(rt,id))){")
+          engine=one(engine,"otherTrain.visible=false;for(let i=0;i<3;i++)rvTraffic.push(rvSimpleTraffic(route.mode,i));","otherTrain.visible=false;for(let i=0;i<(window.rvSafariSafe?2:3);i++)rvTraffic.push(rvSimpleTraffic(route.mode,i));")
+          html=one(html,"function tick(dt){\n if(!scene||fallback||!sim||!train||!train.children.length){if(pool&&lastActive)reset();return}","function tick(dt){\n if(window.rvSafariSafe){if(pool&&lastActive)reset();return;}\n if(!scene||fallback||!sim||!train||!train.children.length){if(pool&&lastActive)reset();return}")
+          # Install orientation guidance for browsers that reject programmatic fullscreen.
+          # HTML includes a working Continue anyway control; do not change normal desktop UI.
+          html=one(html,'</body>','<script>if(window.rvSafariSafe){document.documentElement.dataset.rvSafariSafe="1";const b=document.getElementById("quality");if(b)b.value="low";}</script>\n</body>')
+          p.write_text(engine);h.write_text(html)
+          print('Applied iPhone gameplay profile to',root)
+          PYTHON_PATCH
+          python - site <<'PYTHON_ROSTER'
+          from pathlib import Path
+          import sys
+          root=Path(sys.argv[1] if len(sys.argv)>1 else 'original')
+          p=root/'index.html'
+          s=p.read_text()
+          def one(a,b):
+           global s
+           assert s.count(a)==1,(a[:80],s.count(a))
+           s=s.replace(a,b,1)
+          # Restore only detailed revisions already applied by earlier approvals, plus formerly active native WAG9.
+          # No old rejected duplicate WAP-1, tricolor, old Tejas, or generic unmodeled presets.
+          mapping={
+           'memu':['memu_review03_DMC','memu_Coach'],
+           'redblue_memu':['redblue_memu_review01_DMC','redblue_memu_Coach'],
+           'rcf_memu':['rcf_memu_review02_DMC','rcf_memu_Coach'],
+           'wap7':['wap7_review16_DMC'],
+           'wap5':['wap5_review17_DMC'],
+           'wag9':['wag9_DMC'],
+           'wdp4b_ref':['wdp4b_review12d_DMC'],
+           'wdp4d_ref':['wdp4d_review10d_DMC'],
+           'wdg4_ref':['wdg4_review11d_DMC'],
+           'wdg6g_ref':['wdg6g_review09g_DMC'],
+           'wdg3b_ref':['wdg3b_ref_review08_DMC'],
+           'hgs_ref':['hgs_review06_DMC'],
+           'awc_ref':['awc_review05_DMC'],
+           'b28':['rv18_approved_140','b28_Coach']
+          }
+          import json
+          js=json.dumps(mapping,separators=(',',':'))
+          one("const approvedKeys=new Set(registry.rows.map(r=>r.key)),byNumber=n=>registry.rows.find(r=>r.sequence===n);",
+              "const approvedKeys=new Set(registry.rows.map(r=>r.key)),byNumber=n=>registry.rows.find(r=>r.sequence===n);\nconst restoredModels="+js+";\nfunction restoredValid(id,m){const k=restoredModels[id];if(!k||!m||m.rv24HiddenLegacy||!k.every(x=>!!photoData[x]))return false;const actual=Array.from({length:Math.max(2,m.n||2)},(_,i)=>photoKeyFor(m,i));return actual[0]===k[0]&&(k.length<2||actual.every((x,i)=>x===(i===0||i===actual.length-1?k[0]:k[1])))}")
+          one("(!approvedKeys.has(k)&&!(explicitOldFront.has(id)&&(i===0||i===n-1)))","(!approvedKeys.has(k)&&!(explicitOldFront.has(id)&&(i===0||i===n-1))&&!(restoredModels[id]||[]).includes(k))")
+          one("const strictApproved=approvedStock;approvedStock=function(k,m){return !m?.rv24HiddenLegacy&&strictApproved(k,m)};","const strictApproved=approvedStock;approvedStock=function(k,m){return !m?.rv24HiddenLegacy&&(strictApproved(k,m)||restoredValid(k,m))};")
+          # Prioritize three actual restored MEMU trains on the local routes and vary passenger/AI choices without eager loading the whole fleet.
+          one("const pass=['rvReleaseAmul30520','rvReleaseTejas35013','rvReleaseAmul30052','rv19_wdp091'],fre=['wdg4','rv19_wdg090','rv19_wag098'];",
+              "const locals=['memu','redblue_memu','rcf_memu'],express=['rvReleaseAmul30520','vandeclassic','vandesaffron','wap7','wap5','rvReleaseTejas35013','rvReleaseAmul30052','rv19_wdp091'];const pass=(/memu|local/i.test(rt.name)||locals.includes(selected))?[...locals,...express]:[...express,...locals];const fre=['wdg4','wag9','wdg6g_ref','wdg3b_ref','rv19_wdg090','rv19_wag098'];")
+          p.write_text(s)
+          print('Restored existing detailed train presets:',len(mapping))
+          
+          # Restore ordinary coach menu names using the matching registered detailed models.
+          # ICF sleeper and ICF chair retain their existing reference-mapped real meshes.
+          q=root/'assets/feature-22.js'
+          t=q.read_text()
+          def change(a,b):
+           global t
+           assert t.count(a)==1,(a[:90],t.count(a))
+           t=t.replace(a,b,1)
+          change("rvCoachAvailable=function(){return rvCoachCatalog.filter(c=>c[2]&&byKey.has(c[2]))};","const restoreCoachAliases={general:146,ac3:144,ac3classic:166,economy:164,humsafar:159,garib:158,chair:155,lhb:146};const restoreExistingCoach=new Set(['sleeper','chairicf']);rvCoachAvailable=function(){return rvCoachCatalog.filter(c=>c[0]==='mixed'||c[2]&&byKey.has(c[2])||restoreCoachAliases[c[0]]&&met(restoreCoachAliases[c[0]])||restoreExistingCoach.has(c[0])&&!!photoData[c[2]])};")
+          change("rvPlanCoach=function(m,id,genChoice='auto'){","rvPlanCoach=function(m,id,genChoice='auto'){\n if(restoreCoachAliases[id]&&met(restoreCoachAliases[id]))id='rv18c'+restoreCoachAliases[id];")
+          change("plan=plan.map(p=>p.role?.startsWith('generator')?entry(pn,p.role):p);","plan=plan.map(p=>{if(p.role?.startsWith('generator'))return entry(pn,p.role);const alias={'rf70_lhb_general_ref_Coach':146,'rf70_lhb3ac_182476_Coach':144,'ir_raj3ac_Coach':166,'rf70_ac3economy_ref_Coach':164,'rf70_humsafar_ref_Coach':159,'rf70_garib_rath_ref_Coach':158,'rf70_gomti_d1_ref_Coach':155};const n=alias[p.key];return n&&met(n)?entry(n,p.role,p.label):p});")
+          q.write_text(t)
+          print('Restored standard coach selector aliases without adding unreviewed models.')
+          PYTHON_ROSTER
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+      - name: Publish website
+        id: deployment
+        uses: actions/deploy-pages@v4
