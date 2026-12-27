@@ -1,266 +1,133 @@
 name: Deploy RailVerse
 on:
-  push:
-    branches: [main]
-  workflow_dispatch:
+  push:
+    branches: [main]
+  workflow_dispatch:
 permissions:
-  contents: read
-  pages: write
-  id-token: write
+  contents: read
+  pages: write
+  id-token: write
 jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - uses: actions/configure-pages@v5
-      - name: Download and extract game
-        run: |
-          curl -fL --retry 3 "https://github.com/${GITHUB_REPOSITORY}/releases/download/V2.7/RailVerse_2.7_GitHub_Safari.zip" -o game.zip
-          echo "99422d289f281382bf4b52d5e0b5d26cddf1fd9853db1f482b66bc56b66d3f4e  game.zip" | sha256sum -c -
-          unzip -q game.zip -d site
-          test -f site/index.html
-          test -f site/assets/engine.js
-          test -d site/rv18
-          python - site <<'PYTHON_PATCH'
-          from pathlib import Path
-          import sys
-          root=Path(sys.argv[1] if len(sys.argv)>1 else 'original')
-          p=root/'assets/engine.js'
-          engine=p.read_text()
-          h=root/'index.html'
-          html=h.read_text()
-          def one(s,a,b):
-           assert s.count(a)==1,(a[:80],s.count(a))
-           return s.replace(a,b,1)
-          # iOS-only memory profile; ?rvSafariSafe=1 enables test or Android opt-in.
-          flag="""<script>window.rvSafariSafe=new URLSearchParams(location.search).get('rvSafariSafe')==='1';</script>"""
-          html=one(html,'<head>','<head>'+flag)
-          # Native compressed media playback rather than holding decoded PCM for each clip.
-          stream="""function rvSafariStreamStop(entry){
-           if(!entry?.media)return;
-           try{entry.media.pause();entry.media.onended=null;entry.media.onerror=null;entry.media.removeAttribute('src');entry.media.load()}catch(_){}
-           if(entry.url)URL.revokeObjectURL(entry.url);if(entry.timer)clearTimeout(entry.timer)
-          }
-          function rvSafariStreamPlay(id,channel,vol=.7,loop=false,seconds=0,cue=null){
-           const b=RV_AUDIO_BANK[id];if(!b||!b.data||!rvAudioActive())return false;
-           const old=RV_AUDIO.ch.get(channel);if(old?.id===id&&loop)return true;
-           rvAudioStop(channel);
-           // Bound concurrent native audio decoders on memory-constrained iOS.
-           if(RV_AUDIO.ch.size>=3){let c=[...RV_AUDIO.ch.keys()].find(k=>['platform','vendor','motion','rvRealismPass','rvWheelRail','rvBridge'].includes(k));if(c)rvAudioStop(c);else if(!['horn','startup','pa'].includes(channel))return false}
-           try{
-            let raw=atob(b.data),bytes=new Uint8Array(raw.length);
-            for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
-            let url=URL.createObjectURL(new Blob([bytes],{type:'audio/mpeg'})),media=new Audio();
-            media.preload='metadata';media.loop=loop;media.volume=Math.max(0,Math.min(1,vol));media.src=url;
-            const entry={id,channel,loop,token:++RV_AUDIO.token,source:null,gain:null,vol,media,url,rv16Cue:!!cue};
-            RV_AUDIO.ch.set(channel,entry);
-            const end=()=>{if(RV_AUDIO.ch.get(channel)===entry){RV_AUDIO.ch.delete(channel);rvSafariStreamStop(entry)}};
-            media.onended=end;media.onerror=end;
-            let start=media.play();
-            if(start?.then)start.then(()=>{if(RV_AUDIO.ch.get(channel)!==entry)return;
-              RV_AUDIO.played.push({id,channel,route:route?.id||'',station:rvNearestStation()?.name||'',time:Math.round(sim?.elapsed||0),nativeStream:true});
-              if(RV_AUDIO.played.length>100)RV_AUDIO.played.shift();
-              if(seconds>0)entry.timer=setTimeout(end,seconds*1000)
-            }).catch(()=>{if(cue&&sim?.engine===cue)cue.rv16CueQueued=false;end()});
-            return true
-           }catch(e){console.warn('Safari audio stream unavailable',String(e));return false}
-          }
-          """
-          engine=one(engine,'function rvAudioPlay(id,channel,vol=.7,loop=false){',stream+'\nfunction rvAudioPlay(id,channel,vol=.7,loop=false){\n if(window.rvSafariSafe)return rvSafariStreamPlay(id,channel,vol,loop);')
-          engine=one(engine,'if(!c)return;RV_AUDIO.ch.delete(channel);\n try{c.source?.stop()}','if(!c)return;RV_AUDIO.ch.delete(channel);\n if(c.media){rvSafariStreamStop(c);return;}\n try{c.source?.stop()}')
-          engine=one(engine,'function rvAudioGain(channel,v){let e=RV_AUDIO.ch.get(channel);','function rvAudioGain(channel,v){let e=RV_AUDIO.ch.get(channel);if(e?.media){try{e.media.volume=Math.max(0,Math.min(1,v))}catch(_){}e.vol=v;return;}')
-          # Use exact original startup recording and original cue duration without whole decoded PCM.
-          html=one(html,"let id=c.id,channel='startup',vol=c.kind.includes('cold-start')?.83:.52;","let id=c.id,channel='startup',vol=c.kind.includes('cold-start')?.83:.52;\n if(window.rvSafariSafe){let duration=c.kind.includes('cold-start')?10:Math.max(1,Math.min(3.15,e.duration-.25));let ok=rvSafariStreamPlay(id,channel,vol,false,duration,e);if(ok){e.rv16CueQueued=true;e.startupPlayed=true;RV_AUDIO.startup=true;}return ok;}")
-          # Avoid allocating real-time convolution/extra procedural audio graph on iOS only.
-          html=one(html,"function tick(){let r=R.tick.apply(this,arguments);if(!rvAudioActive()","function tick(){let r=R.tick.apply(this,arguments);if(window.rvSafariSafe)return r;if(!rvAudioActive()")
-          # Lower actual GPU texture budget and limit decode concurrency. Preserve 3D assets.
-          engine=one(engine,"function rvTexturePixelLimit(q,srgb){let raw=","function rvTexturePixelLimit(q,srgb){if(window.rvSafariSafe)return srgb?512:256;let raw=")
-          engine=one(engine,"function rvPerfTextureLimitActive(){let m=rvPerfMem();","function rvPerfTextureLimitActive(){if(window.rvSafariSafe)return 1;let m=rvPerfMem();")
-          engine=one(engine,"function rvPerfPixelCap(w,h,q){\n const l=","function rvPerfPixelCap(w,h,q){\n if(window.rvSafariSafe)return Math.max(.1,Math.min(1,Math.sqrt(230400/(Math.max(1,w)*Math.max(1,h)))));\n const l=")
-          # In opt-in safe mode, reuse fewer approved prototypes and omit the smoke shader while diagnosing start crash.
-          html=one(html,"for(let k of trafficIds(rt,id)){","for(let k of (window.rvSafariSafe?trafficIds(rt,id).slice(0,2):trafficIds(rt,id))){")
-          engine=one(engine,"otherTrain.visible=false;for(let i=0;i<3;i++)rvTraffic.push(rvSimpleTraffic(route.mode,i));","otherTrain.visible=false;for(let i=0;i<(window.rvSafariSafe?2:3);i++)rvTraffic.push(rvSimpleTraffic(route.mode,i));")
-          html=one(html,"function tick(dt){\n if(!scene||fallback||!sim||!train||!train.children.length){if(pool&&lastActive)reset();return}","function tick(dt){\n if(window.rvSafariSafe){if(pool&&lastActive)reset();return;}\n if(!scene||fallback||!sim||!train||!train.children.length){if(pool&&lastActive)reset();return}")
-          # Install orientation guidance for browsers that reject programmatic fullscreen.
-          # HTML includes a working Continue anyway control; do not change normal desktop UI.
-          html=one(html,'</body>','<script>if(window.rvSafariSafe){document.documentElement.dataset.rvSafariSafe="1";const b=document.getElementById("quality");if(b)b.value="low";}</script>\n</body>')
-          p.write_text(engine);h.write_text(html)
-          print('Applied iPhone gameplay profile to',root)
-          PYTHON_PATCH
-          python - site <<'PYTHON_ROSTER'
-          from pathlib import Path
-          import sys
-          root=Path(sys.argv[1] if len(sys.argv)>1 else 'original')
-          p=root/'index.html'
-          s=p.read_text()
-          def one(a,b):
-           global s
-           assert s.count(a)==1,(a[:80],s.count(a))
-           s=s.replace(a,b,1)
-          # Restore only detailed revisions already applied by earlier approvals, plus formerly active native WAG9.
-          # No old rejected duplicate WAP-1, tricolor, old Tejas, or generic unmodeled presets.
-          mapping={
-           'memu':['memu_review03_DMC','memu_Coach'],
-           'redblue_memu':['redblue_memu_review01_DMC','redblue_memu_Coach'],
-           'rcf_memu':['rcf_memu_review02_DMC','rcf_memu_Coach'],
-           'wap7':['wap7_review16_DMC'],
-           'wap5':['wap5_review17_DMC'],
-           'wag9':['wag9_DMC'],
-           'wdp4b_ref':['wdp4b_review12d_DMC'],
-           'wdp4d_ref':['wdp4d_review10d_DMC'],
-           'wdg4_ref':['wdg4_review11d_DMC'],
-           'wdg6g_ref':['wdg6g_review09g_DMC'],
-           'wdg3b_ref':['wdg3b_ref_review08_DMC'],
-           'hgs_ref':['hgs_review06_DMC'],
-           'awc_ref':['awc_review05_DMC'],
-           'b28':['rv18_approved_140','b28_Coach']
-          }
-          import json
-          js=json.dumps(mapping,separators=(',',':'))
-          one("const approvedKeys=new Set(registry.rows.map(r=>r.key)),byNumber=n=>registry.rows.find(r=>r.sequence===n);",
-              "const approvedKeys=new Set(registry.rows.map(r=>r.key)),byNumber=n=>registry.rows.find(r=>r.sequence===n);\nconst restoredModels="+js+";\nfunction restoredValid(id,m){const k=restoredModels[id];if(!k||!m||m.rv24HiddenLegacy||!k.every(x=>!!photoData[x]))return false;const actual=Array.from({length:Math.max(2,m.n||2)},(_,i)=>photoKeyFor(m,i));return actual[0]===k[0]&&(k.length<2||actual.every((x,i)=>x===(i===0||i===actual.length-1?k[0]:k[1])))}")
-          one("(!approvedKeys.has(k)&&!(explicitOldFront.has(id)&&(i===0||i===n-1)))","(!approvedKeys.has(k)&&!(explicitOldFront.has(id)&&(i===0||i===n-1))&&!(restoredModels[id]||[]).includes(k))")
-          one("const strictApproved=approvedStock;approvedStock=function(k,m){return !m?.rv24HiddenLegacy&&strictApproved(k,m)};","const strictApproved=approvedStock;approvedStock=function(k,m){return !m?.rv24HiddenLegacy&&(strictApproved(k,m)||restoredValid(k,m))};")
-          # Keep approved depot WDG-4 pilot loaded even in opt-in safe mode when driving MEMU.
-          one("let plans=[];\n try{\n  for(let k of (window.rvSafariSafe?", "let plans=[];\n try{\n  if(rt.mode==='ir'&&stock.wdg4?.rv18Lead)await registry.loadSet([stock.wdg4.rv18Lead]);\n  for(let k of (window.rvSafariSafe?")
-          # Prioritize three actual restored MEMU trains on the local routes and vary passenger/AI choices without eager loading the whole fleet.
-          one("const pass=['rvReleaseAmul30520','rvReleaseTejas35013','rvReleaseAmul30052','rv19_wdp091'],fre=['wdg4','rv19_wdg090','rv19_wag098'];",
-              "const locals=['memu','redblue_memu','rcf_memu'],express=['rvReleaseAmul30520','vandeclassic','vandesaffron','wap7','wap5','rvReleaseTejas35013','rvReleaseAmul30052','rv19_wdp091'];const pass=(/memu|local/i.test(rt.name)||locals.includes(selected))?[...locals,...express]:[...express,...locals];const fre=['wdg4','wag9','wdg6g_ref','wdg3b_ref','rv19_wdg090','rv19_wag098'];")
-          p.write_text(s)
-          print('Restored existing detailed train presets:',len(mapping))
-          
-          # Restore ordinary coach menu names using the matching registered detailed models.
-          # ICF sleeper and ICF chair retain their existing reference-mapped real meshes.
-          q=root/'assets/feature-22.js'
-          t=q.read_text()
-          def change(a,b):
-           global t
-           assert t.count(a)==1,(a[:90],t.count(a))
-           t=t.replace(a,b,1)
-          change("rvCoachAvailable=function(){return rvCoachCatalog.filter(c=>c[2]&&byKey.has(c[2]))};","const restoreCoachAliases={general:146,ac3:144,ac3classic:166,economy:164,humsafar:159,garib:158,chair:155,lhb:146};const restoreExistingCoach=new Set(['sleeper','chairicf']);rvCoachAvailable=function(){return rvCoachCatalog.filter(c=>c[0]==='mixed'||c[2]&&byKey.has(c[2])||restoreCoachAliases[c[0]]&&met(restoreCoachAliases[c[0]])||restoreExistingCoach.has(c[0])&&!!photoData[c[2]])};")
-          change("rvPlanCoach=function(m,id,genChoice='auto'){","rvPlanCoach=function(m,id,genChoice='auto'){\n if(restoreCoachAliases[id]&&met(restoreCoachAliases[id]))id='rv18c'+restoreCoachAliases[id];")
-          change("plan=plan.map(p=>p.role?.startsWith('generator')?entry(pn,p.role):p);","plan=plan.map(p=>{if(p.role?.startsWith('generator'))return entry(pn,p.role);const alias={'rf70_lhb_general_ref_Coach':146,'rf70_lhb3ac_182476_Coach':144,'ir_raj3ac_Coach':166,'rf70_ac3economy_ref_Coach':164,'rf70_humsafar_ref_Coach':159,'rf70_garib_rath_ref_Coach':158,'rf70_gomti_d1_ref_Coach':155};const n=alias[p.key];return n&&met(n)?entry(n,p.role,p.label):p});")
-          q.write_text(t)
-          print('Restored standard coach selector aliases without adding unreviewed models.')
-          PYTHON_ROSTER
-          python - site <<'PYTHON_IPHONE'
-          from pathlib import Path
-          import sys,re,shutil,base64,json,hashlib
-          root=Path(sys.argv[1])
-          ios=root/'iphone'
-          assert not ios.exists()
-          ios.mkdir()
-          for p in root.iterdir():
-           if p==ios: continue
-           if p.is_dir(): shutil.copytree(p,ios/p.name)
-           else: shutil.copy2(p,ios/p.name)
-          h=ios/'index.html'; p=ios/'assets/engine.js'; html=h.read_text(); eng=p.read_text()
-          def one(s,a,b):
-           assert s.count(a)==1,(a[:110],s.count(a))
-           return s.replace(a,b,1)
-          # Separate iOS entry point. Original Android and PC files are not altered.
-          html=one(html,"window.rvSafariSafe=new URLSearchParams(location.search).get('rvSafariSafe')==='1';","window.rvSafariSafe=true;window.rvIPhoneHD=true;")
-          # Existing safe profile forced the lowest preset and a 230,400-pixel backbuffer.
-          # Preserve authored source maps; scale the frame to the device display within a 1080p buffer.
-          eng=one(eng,"if(window.rvSafariSafe)return srgb?512:256;","if(window.rvIPhoneHD)return Math.min(rvPerfNativeLimits().maxTexture,q==='4k'?(srgb?2048:1024):(srgb?1024:512));if(window.rvSafariSafe)return srgb?512:256;")
-          eng=one(eng,"if(window.rvSafariSafe)return Math.max(.1,Math.min(1,Math.sqrt(230400/(Math.max(1,w)*Math.max(1,h)))));","""if(window.rvIPhoneHD){
-            const l=rvPerfNativeLimits(),d=Math.max(1,devicePixelRatio||1),maxW=q==='low'?960:q==='balanced'?1280:1920,maxH=q==='low'?540:q==='balanced'?720:1080;
-            return Math.max(.1,Math.min(d,maxW/w,maxH/h,l.maxTexture/w,l.maxTexture/h,l.renderbuffer/w,l.renderbuffer/h,l.width/w,l.height/h));
-           }
-           if(window.rvSafariSafe)return Math.max(.1,Math.min(1,Math.sqrt(230400/(Math.max(1,w)*Math.max(1,h)))));""")
-          # Release the drawing buffer after compositing on iPhone; don't use a permanent extra copy.
-          eng=one(eng,"preserveDrawingBuffer:true","preserveDrawingBuffer:!window.rvIPhoneHD")
-          # Existing station/scenery retirement only freed sign materials, so instance GPU attributes
-          # survived until renderer/GC cleanup. Retire those attributes explicitly without disposing shared train meshes.
-          eng=one(eng,"function disposeGroup(g){if(!g)return;","function disposeGroup(g){if(!g)return;if(window.rvIPhoneHD)g.traverse(o=>{if(o.isInstancedMesh){o.dispose?.();window.rvIOSDiag&&(window.rvIOSDiag.disposedInstances++);}});")
-          # 30Hz foreground update limits the work/heat without changing train velocity or simulation time.
-          eng=one(eng,"function frame(now){requestAnimationFrame(frame);let dt=","let rvIOSLastFrame=-1e9;function frame(now){requestAnimationFrame(frame);if(window.rvIPhoneHD&&now-rvIOSLastFrame<30)return;rvIOSLastFrame=now;let dt=")
-          # Improve exterior depth precision; interior view keeps original near plane.
-          eng=one(eng,"renderer.render(scene,camera)}\nfunction updateRakes()","if(window.rvIPhoneHD){let near=camMode===0||camMode===7?.15:.4;if(camera.near!==near){camera.near=near;camera.updateProjectionMatrix()}}renderer.render(scene,camera)}\nfunction updateRakes()")
-          # Keep the nearby station fully detailed. Omit distant unviewable adjacent stations from the live group.
-          eng=one(eng,"i<=Math.min(stations.length-1,idx+1);i++)stationModel(i);","i<=Math.min(stations.length-1,idx+1);i++)if(!window.rvIPhoneHD||i===idx||Math.abs(stations[i].z-pos)<1200)stationModel(i);")
-          # Native stream path: no base64 decode or Blob copies in play / startup; original bytes preserved.
-          eng=one(eng,"let raw=atob(b.data),bytes=new Uint8Array(raw.length);\n  for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);\n  let url=URL.createObjectURL(new Blob([bytes],{type:'audio/mpeg'})),media=new Audio();","""let url=null,src=b.data;
-              if(!src.startsWith('rv-audio/')){let raw=atob(src),bytes=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);url=URL.createObjectURL(new Blob([bytes],{type:raw.startsWith('RIFF')?'audio/wav':'audio/mpeg'}));src=url}
-              let media=new Audio();""")
-          eng=one(eng,"media.src=url;","media.src=src;")
-          eng=one(eng,"let p=(async()=>{let raw=atob(b.data),bytes=new Uint8Array(raw.length);","let p=(async()=>{if(b.data.startsWith('rv-audio/')){let r=await fetch(b.data);if(!r.ok)throw Error('Audio fetch '+r.status);return await ctx.decodeAudioData(await r.arrayBuffer())}let raw=atob(b.data),bytes=new Uint8Array(raw.length);")
-          # Retain PBR and GI but constrain the auxiliary shadow and reflection render buffers.
-          html=one(html,"function tier(opt){return tiers[opt.quality]","function tier(opt){if(window.rvIPhoneHD&&opt.quality!=='low')return tiers.medium;return tiers[opt.quality]")
-          html=one(html,"if(window.rvRealPerf?.noReflection(settings)){reset();return}","if(window.rvIPhoneHD||window.rvRealPerf?.noReflection(settings)){reset();return}")
-          # Guard cache eviction: legacy review modules keep their own cached clone references.
-          # Only evict external registry prototypes that are reloadable, with other prototypes protected.
-          html=one(html,"const entries=[...photoMeshCache.entries()].map(([key,r])=>({key,resources:resources(r)}));","""const allEntries=[...photoMeshCache.entries()].map(([key,r])=>({key,resources:resources(r)}));
-           const reloadable=window.rvIPhoneHD?new Set(window.rv18Fleet?.rows?.map(r=>r.key)||[]):null;
-           if(reloadable)for(const e of allEntries)if(!reloadable.has(e.key))for(const r of e.resources)others.add(r);
-           const entries=reloadable?allEntries.filter(e=>reloadable.has(e.key)):allEntries;""")
-          html=one(html,"const b=F.budget(quality,tier(),mem()),p=new Set();","const b=window.rvIPhoneHD?{bytes:160*1024*1024,entries:8}:F.budget(quality,tier(),mem()),p=new Set();")
-          # Avoid forcing low quality; keep chosen 1080p/4K menus. Actual framebuffer dimensions are shown.
-          html=one(html,'if(window.rvSafariSafe){document.documentElement.dataset.rvSafariSafe="1";const b=document.getElementById("quality");if(b)b.value="low";}','if(window.rvIPhoneHD){document.documentElement.dataset.rvIPhoneHD="1";const b=document.getElementById("quality");if(b){b.dataset.rvFixedProfile="iphone";b.value="hd";quality="hd";resize();}window.rvIOSDiag={disposedInstances:0};}')
-          # Keep URL/launcher defaults aligned with actual render profile, including 4K selection.
-          html=one(html,"qualityMode=['low','hd','4k','adaptive'].includes(p.get('quality'))?p.get('quality'):'low';","qualityMode=['low','hd','4k','adaptive'].includes(p.get('quality'))?p.get('quality'):'hd';")
-          html=one(html,"$('quality').value=qualityMode;","$('quality').value=qualityMode;quality=qualityMode;resize();")
-          # Restrict decoded audio lifetime even if special features use WebAudio directly.
-          eng=one(eng,"RV_AUDIO.buffers.set(id,p);p.catch","RV_AUDIO.buffers.set(id,p);if(window.rvIPhoneHD)while(RV_AUDIO.buffers.size>2)RV_AUDIO.buffers.delete(RV_AUDIO.buffers.keys().next().value);p.catch")
-          # Make audio data files on demand, preserving all original bytes (MP3/WAV);
-          # existing app-specific sound mappings remain intact.
-          audio=ios/'rv-audio';audio.mkdir(); n=0; total=0; boot_used=set()
-          boots={}
-          for q in sorted((ios/'assets').glob('boot-*.js')):
-           for m in re.finditer(r'window\.__RV_BOOT_B64\[(\d+)\]="([A-Za-z0-9+/=]+)";',q.read_text()):
-            boots[int(m.group(1))]=m.group(2)
-          def external(b64):
-           global n,total
-           data=base64.b64decode(b64,validate=True)
-           ext='wav' if data.startswith(b'RIFF') and data[8:12]==b'WAVE' else 'mp3'
-           assert ext=='wav' or data.startswith(b'ID3') or (data[0]==255 and data[1]&224==224),data[:10]
-           name=hashlib.sha256(data).hexdigest()[:24]+'.'+ext
-           f=audio/name
-           if not f.exists(): f.write_bytes(data); n+=1;total+=len(data)
-           return json.dumps('rv-audio/'+name)
-          pat=re.compile(r'("data"\s*:\s*)(?:"([A-Za-z0-9+/=]{1000,})"|window\.__RV_BOOT_B64\[(\d+)\])')
-          def replace_audio(m):
-           b64=m.group(2)
-           if b64 is None:
-            idx=int(m.group(3));boot_used.add(idx);b64=boots[idx]
-           return m.group(1)+external(b64)
-          a=eng.index('const RV_AUDIO_BANK='); b=eng.index('const RV_AUDIO=',a)
-          eng=eng[:a]+pat.sub(replace_audio,eng[a:b])+eng[b:]
-          for file in ['feature-00.js','feature-23.js']:
-           q=ios/'assets'/file; q.write_text(pat.sub(replace_audio,q.read_text()))
-          q=ios/'assets/feature-25.js'
-          s=q.read_text()
-          a=s.index('const RV_ONBOARD_BANK=');b=s.index(';',a)
-          s0=s[a+len('const RV_ONBOARD_BANK='):b]
-          bank=json.loads(s0)
-          for gender,items in bank.items():
-           for name,data in items.items():items[name]=json.loads(external(data))
-          q.write_text(s[:a]+'const RV_ONBOARD_BANK='+json.dumps(bank,ensure_ascii=False,separators=(',',':'))+s[b:])
-          # A boot entry may still be referenced by non-audio code. Remove only entirely unused data.
-          remaining=''.join([eng,html]+[q.read_text() for q in (ios/'assets').glob('feature-*.js')])
-          for q in (ios/'assets').glob('boot-*.js'):
-           s=q.read_text()
-           for idx in boot_used:
-            if f'window.__RV_BOOT_B64[{idx}]' not in remaining:
-             s=re.sub(r'window\.__RV_BOOT_B64\['+str(idx)+r'\]="[A-Za-z0-9+/=]+";\n?', '', s)
-           q.write_text(s)
-          # Improve hard-refresh diagnosis without logging personal data.
-          html=one(html,'</body>','''<script>
-          window.rvIOSStatus=()=>({profile:"iPhone-HD",quality,buffer:[renderer?.domElement?.width,renderer?.domElement?.height],
-           textureCap:[rvTexturePixelLimit(quality,true),rvTexturePixelLimit(quality,false)],gpu:renderer?.info?.memory,
-           disposedInstances:window.rvIOSDiag?.disposedInstances||0,perf:window.rvRealPerf?.status?.(),audioFiles:true});
-          </script></body>''')
-          p.write_text(eng);h.write_text(html)
-          assert n>80,(n,total)
-          print('iPhone HD entry built; native audio files:',n,'bytes:',total,'boot audio slots:',len(boot_used))
-          PYTHON_IPHONE
-          test -f site/iphone/index.html
-          test -d site/iphone/rv-audio
-      - uses: actions/upload-pages-artifact@v4
-        with:
-          path: site
-      - name: Publish website
-        id: deployment
-        uses: actions/deploy-pages@v4
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v5
+      - name: Download and extract game
+        run: |
+          # Complete original RailVerse build script, compressed for mobile copy/paste.
+          cat > railverse-build.b64 <<'RAILVERSE_BUILD_DATA'
+          H4sIAAAAAAACA81ceXObyrL/X59irHvLwDFCi5fYUojLcdY6WfycnHPqPkXlQjCSiBEQQF5i67u/X/cAQouz3XtuvVTFhll6Znp6
+          78buLAlEY/RGNBqJzJJbsSvqkyyL026zOfazyWxoudG0+c+7l68/vvrj6cX587P3H15/fH/+r3kzkYF0Upk2veg6DCLHa/7ZsR41
+          zx0/+FMmqbzA28VLP3s1G158cEZO4ltf/bguGpEYO1NJLzXpTiJRPzra63S8zuHRqHPY3j3sDEd7w/2Oty9bw32vc+B63qg98o4O
+          93e9YXu0hwEHB0N3/wC/vN3RnhQlwLq4F+nE6ewfpLOpaLiiUZuFaBeNL+UY0fBE6meylsk0w+H5pemHnryxJtk0WG530lRmaVOG
+          Yz+U1uc071UgmslV+7AW32aTKBQNbhKPH2tn//r46v27i7OTj6evtNooiaYidrJJ4A+FP42jJBNneK3lz+ltWkuiKLOpUceb5STj
+          q357IPyRCGRYNhlP2kIGqRRalPjYjhNoRi22aW5TW92nVlOPdmwl0vEuMnmT6UZtkg9fHFer0U97sjTMkyMRhVJPTcccGt2aIPC0
+          V5DDLMx0x7Dttqk7/e5ha2AuWo2aAB3NkhAjExkHjit1QDDbRu0fwn//oRGFwa2YymkEWouTaOQHsieOkytFIPgpbRwydIaBTAWj
+          OkrESeglke+JKM4afmjVRoEztuv1+uPUTfw4e3KN00TX1hKUUF6LP87ffJBO4k7OnMSZpnoQuU7mR6GVcqthjWWma9VpGs5la22t
+          97iZw8YyCkGEDnowtccTYOqJVj7s0H7ogO8A/UoKcEycSCDMw0k93xHAw+3QcS9FghuWicgmTigmUeD54Vh40o08DD07fStGOKx0
+          3IlwAz+2ammGO5nSSUez0KWdi3Kz3PUhi2JdhmBc464GctG3+OXY4nUNdRW9mkDbHfeoDit2ZqnUjV61DecDTXh2OAuC1Y4kiZL1
+          jgTXeCVPsizxh7NM6lqauNoyUBILujEH2t2JfmHczXmXagREj4EbApir6FK+H36Wbob3Sm+vHJv5U5kYLgRO8hGP0Sxb6qjNaw9g
+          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
+          RAILVERSE_BUILD_DATA
+          base64 -d railverse-build.b64 | gzip -d > railverse-build.sh
+          echo '2aebdb551a81bfbd6e7f7b1544ff1c0831a722ae6d4ae032b279fdabaea742bd  railverse-build.sh' | sha256sum -c -
+          bash -e -o pipefail railverse-build.sh
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+      - name: Publish website
+        id: deployment
+        uses: actions/deploy-pages@v4
